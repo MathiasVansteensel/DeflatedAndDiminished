@@ -265,6 +265,15 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 /// The build of the translator: a hash of this crate's sources (`build.rs`).
 pub const SOURCE: &str = env!("VICTORY_SHADER_SOURCE_HASH");
 
+/// Whether the two host waves of a console wave in a group of several console waves may meet
+/// each other alone, through an LDS counter (`lower::with_pair_meetings`), for programs with no
+/// other supported form. `VICTORY_PAIR_MEET=0` disables it; disabled programs retain wave64
+/// requirements. This changes generated shaders, so clear the shader cache when changing it.
+pub fn pair_meetings() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAIR_MEET").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
@@ -714,6 +723,23 @@ pub(crate) fn emit(
             report("local waves (APPROXIMATE, any mask)", &local);
             if done(&local) {
                 return local.map(|(shader, _)| shader);
+            }
+        }
+        // Last of all, for a group of more than one host wave that no other form took: the
+        // per-lane branches taken wave-wide, each console wave's two host waves meeting only
+        // each other with a bounded wait. This avoids cross-wave group barriers in divergent
+        // branches; it is exact for pair-coherent decisions and is opt-out with VICTORY_PAIR_MEET=0.
+        let several = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32);
+        if several && pair_meetings() {
+            for base in [forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)]
+                .into_iter()
+                .flatten()
+            {
+                let again = lower::with_pair_meetings(|| widen(c, native, base, &[], why));
+                report("wave-wide branches, pair barriers", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
             }
         }
     }

@@ -402,6 +402,29 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    /// A new block that takes `b`'s phis and body so far, and every branch to `b`: `b` keeps
+    /// its terminator and is entered from the new block's (yet to be written) code.
+    pub fn split_front(&mut self, b: usize) -> usize {
+        let front = self.new_block();
+        self.blocks[front].phis = std::mem::take(&mut self.blocks[b].phis);
+        self.blocks[front].body = std::mem::take(&mut self.blocks[b].body);
+        // (a shortcut names a run of its head's body: that body is the front's now)
+        for s in &mut self.shortcuts {
+            if s.0 == b {
+                s.0 = front;
+            }
+        }
+        let to = |t: usize| if t == b { front } else { t };
+        for blk in &mut self.blocks {
+            blk.term = match blk.term {
+                Some(Term::Br(t)) => Some(Term::Br(to(t))),
+                Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, to(t), to(f))),
+                t => t,
+            };
+        }
+        front
+    }
+
     pub(crate) fn finish_shortcuts(&mut self) {
         for (head, start, end, cond) in std::mem::take(&mut self.shortcuts).into_iter().rev() {
             let (slow, join) = (self.new_block(), self.new_block());
