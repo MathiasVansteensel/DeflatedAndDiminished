@@ -21,5 +21,30 @@ jobs:
           components: rustfmt, clippy
       - name: Check workspace
         run: cargo check --locked --workspace --target x86_64-pc-windows-msvc
-      - name: Test workspace
-        run: cargo test --locked --workspace --target x86_64-pc-windows-msvc
+
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - victory-core
+          - victory-formats
+          - victory-game
+          - victory-gpu
+          - victory-hle
+          - victory-loader
+          - victory-pe
+          - victory-pipeline
+          - victory-shader
+          - victory
+          - xtask
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-pc-windows-msvc
+      - name: Test ${{ matrix.package }}
+        run: cargo test --locked --package ${{ matrix.package }} --target x86_64-pc-windows-msvc
