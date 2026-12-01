@@ -360,9 +360,19 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads (`VICTORY_DRAW_WAIT_MS`,
+/// else 500 ms; NVIDIA: 50 ms).
 fn wait_budget() -> Duration {
-    std::time::Duration::from_millis(500)
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let nvidia = crate::host::host().is_some_and(|h| h.nvidia());
+        Duration::from_millis(
+            std::env::var("VICTORY_DRAW_WAIT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(if nvidia { 50 } else { 500 }),
+        )
+    })
 }
 
 /// As [`wait_budget`], for passes over the screen. Below the title's 30 s
@@ -434,7 +444,16 @@ pub(crate) fn ready_for_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_some() || p.graphics.is_some() || p.shaders.is_empty() {
         return None;
     }
-    const MOST: Duration = Duration::from_secs(8);
+    static MOST: OnceLock<Duration> = OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        let nvidia = crate::host::host().is_some_and(|h| h.nvidia());
+        Duration::from_millis(
+            std::env::var("VICTORY_DISPATCH_WAIT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(if nvidia { 100 } else { 8000 }),
+        )
+    });
     static WAITED: AtomicU64 = AtomicU64::new(0);
     static SINCE: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
     let frame = crate::frame::current();
@@ -448,7 +467,7 @@ pub(crate) fn ready_for_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 began
             }
         };
-        let left = MOST.saturating_sub(began.duration_since(first));
+        let left = most.saturating_sub(began.duration_since(first));
         if left.is_zero() {
             return None;
         }
@@ -630,6 +649,7 @@ struct Queue {
     slow: Ahead,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    requested_slow: VecDeque<Arc<Pending>>,
 }
 
 impl Queue {
@@ -640,16 +660,24 @@ impl Queue {
             slow: Ahead::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            requested_slow: VecDeque::new(),
         }
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, super::library::slow(&p.key))
+        let slow_now = p.graphics.is_none() && super::library::slow_now(&p.key);
+        self.push_as(p, priority, super::library::slow(&p.key), slow_now)
     }
 
-    fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
+    fn push_as(
+        &mut self,
+        p: &Arc<Pending>,
+        priority: u8,
+        slow: bool,
+        slow_now: bool,
+    ) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -657,6 +685,8 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
+        } else if priority == REQUESTED && slow_now {
+            self.requested_slow.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if slow {
@@ -667,10 +697,22 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+    fn pop(
+        &mut self,
+        screens_only: bool,
+        slow_limit: usize,
+        requested_slow_limit: usize,
+    ) -> Option<Arc<Pending>> {
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
             p = self.requested.pop_front().or_else(|| {
+                if self.slow_now < requested_slow_limit
+                    && let Some(p) = self.requested_slow.pop_front()
+                {
+                    p.was_slow.store(true, Ordering::Relaxed);
+                    self.slow_now += 1;
+                    return Some(p);
+                }
                 let pos = super::library::position();
                 let quick = self.early.next_key(pos);
                 let slow = (self.slow_now < slow_limit)
@@ -726,11 +768,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
 
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
+/// Keep three workers free for quick requested pipelines, especially the draws' pipelines.
+const QUICK_WORKERS: usize = 3;
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let requested_slow_limit = WORKERS
+        .load(Ordering::Relaxed)
+        .saturating_sub(QUICK_WORKERS)
+        .max(1);
     loop {
-        if let Some(p) = queue.pop(screens_only, SLOW_LIMIT) {
+        if let Some(p) = queue.pop(screens_only, SLOW_LIMIT, requested_slow_limit) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -749,7 +798,14 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count(std::thread::available_parallelism().map_or(2, |n| n.get()));
+        let workers = std::env::var("VICTORY_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or_else(
+                || worker_count(std::thread::available_parallelism().map_or(2, |n| n.get())),
+                |n| n.clamp(1, 16),
+            );
+        WORKERS.store(workers, Ordering::Relaxed);
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         guard_start();
@@ -894,11 +950,11 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &requested));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &earlier));
+        assert!(queue.pop(false, 1, 1).is_none());
     }
 
     #[test]
@@ -907,21 +963,21 @@ mod tests {
         let (long, longer, asked, quick) = (new(), new(), new(), new());
         let mut queue = Queue::new();
         for p in [&long, &longer, &asked] {
-            assert_eq!(queue.push_as(p, EARLY, true), Some(true));
+            assert_eq!(queue.push_as(p, EARLY, true, false), Some(true));
         }
-        assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&quick, EARLY, false, false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
-        assert!(queue.pop(false, 1).is_none());
-        assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &quick));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &long));
+        assert!(queue.pop(false, 1, 1).is_none());
+        assert_eq!(queue.push_as(&asked, REQUESTED, true, false), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &asked));
         assert!(!asked.was_slow.load(Ordering::Relaxed));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(queue.pop(false, 1, 1).is_none());
         queue.slow_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &longer));
+        assert!(queue.pop(false, 1, 1).is_none());
     }
 
     /// Passes over the screen go before all others, and workers of their own
@@ -937,8 +993,8 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push(&world, REQUESTED), Some(true));
         assert_eq!(queue.push(&screen, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
-        assert!(queue.pop(true, 1).is_none());
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1, 1).unwrap(), &screen));
+        assert!(queue.pop(true, 1, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &world));
     }
 }

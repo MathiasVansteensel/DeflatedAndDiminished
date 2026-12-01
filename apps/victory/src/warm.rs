@@ -12,8 +12,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use victory_hle::known_pipelines as known;
 
-/// A pipeline that takes longer is taken for one the compiler hangs on.
-const LONGEST: Duration = Duration::from_secs(45);
+/// A pipeline that takes longer is taken for one the compiler hangs on
+/// (`VICTORY_WARM_LONGEST_S`; NVIDIA's shadow pipelines can take over a minute).
+fn longest() -> Duration {
+    static S: OnceLock<u64> = OnceLock::new();
+    Duration::from_secs(*S.get_or_init(|| {
+        std::env::var("VICTORY_WARM_LONGEST_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&s: &u64| s > 0)
+            .unwrap_or(45)
+    }))
+}
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
@@ -502,7 +512,7 @@ fn checkpoint_worker(
         } else {
             std::thread::sleep(Duration::from_millis(10));
         }
-        if last.elapsed() >= LONGEST {
+        if last.elapsed() >= longest() {
             // No blocking wait after TerminateProcess: a debugger can hold a
             // faulting thread suspended even during its last instructions.
             if worker.try_wait()?.is_none() {
@@ -510,7 +520,7 @@ fn checkpoint_worker(
             }
             return Ok(Some((
                 made,
-                format!("unresponsive for {} s", LONGEST.as_secs()),
+                format!("unresponsive for {} s", longest().as_secs()),
             )));
         }
     }

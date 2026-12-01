@@ -925,6 +925,11 @@ impl Host {
         id
     }
 
+    /// Whether the selected D3D12 adapter is an NVIDIA device.
+    pub(crate) fn nvidia(&self) -> bool {
+        self.adapter_id()[..4] == 0x10de_u32.to_le_bytes()
+    }
+
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
         // SAFETY: a plain query.

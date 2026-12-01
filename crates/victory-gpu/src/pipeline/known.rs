@@ -471,14 +471,20 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
     }
     let next = AtomicUsize::new(0);
     let repaired = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..super::prepared::jobs().min(ranges.len()))
             .map(|_| {
                 scope.spawn(|| -> std::io::Result<()> {
                     while let Some(bytes) = ranges.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if !crate::shader_cache::on_disk(&build, bytes) {
-                            crate::shader_cache::precompile(bytes)
-                                .map_err(std::io::Error::other)?;
+                            if let Err(e) = crate::shader_cache::precompile(bytes) {
+                                let n = failed.fetch_add(1, Ordering::Relaxed) + 1;
+                                if n <= 20 || n.is_power_of_two() {
+                                    println!("shader not translated ({n} so far): {e}");
+                                }
+                                continue;
+                            }
                             if !crate::shader_cache::on_disk(&build, bytes) {
                                 return Err(std::io::Error::other("shader translation not saved"));
                             }
@@ -495,6 +501,10 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
         for w in workers {
             w.join()
                 .map_err(|_| std::io::Error::other("shader worker stopped"))??;
+        }
+        let failed = failed.load(Ordering::Relaxed);
+        if failed != 0 {
+            println!("{failed} shaders this host does not take were left untranslated");
         }
         Ok(())
     })
@@ -528,6 +538,14 @@ pub fn fingerprint() -> String {
             u8::from(victory_shader::emit::ray_probe::enabled()),
             u8::from(true),
         ]);
+        let part = |bytes: &[u8]| blake3::hash(bytes).to_hex()[..12].to_owned();
+        tracing::debug!(
+            translation = part(&crate::shader_cache::translation()),
+            driver = host.driver(),
+            adapter = part(&host.adapter_id()),
+            library = super::library::native_id().map_or("none".to_owned(), |id| part(&id)),
+            "pipeline fingerprint parts"
+        );
     }
     h.finalize().to_hex()[..16].to_owned()
 }

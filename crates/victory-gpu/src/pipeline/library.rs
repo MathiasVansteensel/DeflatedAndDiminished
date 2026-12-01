@@ -786,7 +786,7 @@ fn write_cache(dir: &std::path::Path) {
     let slow: Vec<String> = slow_ones()
         .iter()
         .flatten()
-        .map(|(key, ms)| format!("{key} {ms}"))
+        .map(|(key, (most, last))| format!("{key} {most} {last}"))
         .collect();
     let order = order_snapshot();
     let written = library_written
@@ -904,28 +904,34 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 }
 
 /// How long each title pipeline that took long to make took, in ms (beside
-/// the early list; a key may be there more than once).
+/// the early list; a key may be there more than once): the longest, then the
+/// latest. A pipeline made from its prepared blob in no time stays known as
+/// slow for a cold cache, but is not one now.
 const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
-static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+type Slow = std::collections::HashMap<String, (u64, u64)>;
+static SLOW: Mutex<Option<Slow>> = Mutex::new(None);
 
-fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
+fn slow_ones() -> std::sync::MutexGuard<'static, Option<Slow>> {
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
     if slow.is_none() {
         let listed = DIR
             .get()
             .and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok())
             .unwrap_or_default();
-        *slow = Some(
-            listed
-                .lines()
-                .filter_map(|l| l.split_once(' '))
-                .filter_map(|(key, ms)| Some((key.to_owned(), ms.parse().ok()?)))
-                .collect(),
-        );
+        *slow = Some(listed.lines().filter_map(parse_slow).collect());
     }
     slow
+}
+
+/// A line of [`SLOW_FILE`]: `key longest [latest]`.
+fn parse_slow(line: &str) -> Option<(String, (u64, u64))> {
+    let mut words = line.split(' ');
+    let key = words.next()?;
+    let most: u64 = words.next()?.parse().ok()?;
+    let last = words.next().and_then(|w| w.parse().ok()).unwrap_or(most);
+    Some((key.to_owned(), (most, last)))
 }
 
 /// Whether making the title pipeline with `key` took [`SLOW_MS`] in this or
@@ -934,18 +940,33 @@ pub(crate) fn slow(key: &str) -> bool {
     slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
 }
 
+/// Whether the latest making of the title pipeline with `key` took
+/// [`SLOW_MS`] (in this run or the last that made it).
+pub(crate) fn slow_now(key: &str) -> bool {
+    slow_ones()
+        .as_ref()
+        .and_then(|s| s.get(key))
+        .is_some_and(|&(_, last)| last >= SLOW_MS)
+}
+
 /// The title pipeline with `key` took `ms` to make.
 pub(crate) fn note_time(key: &str, ms: u64) {
-    if ms < SLOW_MS {
-        return;
-    }
     let mut slow = slow_ones();
-    let known = slow
-        .get_or_insert_default()
-        .entry(key.to_owned())
-        .or_insert(0);
-    if ms > *known {
-        *known = ms;
+    let slow = slow.get_or_insert_default();
+    let changed = match slow.get_mut(key) {
+        Some((most, last)) => {
+            let changed = ms > *most || (*last >= SLOW_MS) != (ms >= SLOW_MS);
+            *most = (*most).max(ms);
+            *last = ms;
+            changed
+        }
+        None if ms >= SLOW_MS => {
+            slow.insert(key.to_owned(), (ms, ms));
+            true
+        }
+        None => false,
+    };
+    if changed {
         // With the next save of the early list.
         USED_CHANGED.store(true, Ordering::Relaxed);
     }

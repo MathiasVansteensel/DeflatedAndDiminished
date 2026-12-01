@@ -950,6 +950,25 @@ pub(crate) fn allocation_info(
     info
 }
 
+/// Maximum blocks of pooled textures (`VICTORY_TEXTURE_POOL_MB`; zero is unlimited).
+/// NVIDIA defaults to 1,536 MB to leave room for the title's other allocations on 12 GB cards.
+fn texture_blocks_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let nvidia = crate::host::host().is_some_and(|h| h.nvidia());
+        let mb = std::env::var("VICTORY_TEXTURE_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(if nvidia { 1536 } else { 0 });
+        if mb == 0 {
+            return u64::MAX;
+        }
+        let most = (mb << 20).div_ceil(BLOCK);
+        tracing::info!("texture blocks: at most {most} ({mb} MB; VICTORY_TEXTURE_POOL_MB)");
+        most
+    })
+}
+
 pub(crate) unsafe fn texture_with_growth(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
@@ -971,6 +990,8 @@ pub(crate) unsafe fn texture_with_growth(
         return None;
     }
     let mut dropped = Vec::new();
+    // Past the cap, allocate textures individually so pooled blocks can be returned once empty.
+    let grow = grow && (lock(&TEXTURES).blocks() as u64) < texture_blocks_most();
     let taken = lock(&TEXTURES).take_piece(
         info.SizeInBytes,
         info.Alignment.max(1),

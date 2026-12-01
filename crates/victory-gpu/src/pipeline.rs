@@ -633,13 +633,45 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// NVIDIA's two console defragmenter compute shaders have no useful work on the host and cost
+/// frame time; the fork leaves them out by default. Override with comma-separated shader hashes.
+#[cfg(windows)]
+fn left_out_hashes() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let value = std::env::var("VICTORY_LEAVE_OUT").unwrap_or_else(|_| {
+            if crate::host::host().is_some_and(|h| h.nvidia()) {
+                "02384a60fda6f2d0,22338086ea4c5364".to_owned()
+            } else {
+                String::new()
+            }
+        });
+        let hashes = parse_skip_hashes(&value);
+        if !hashes.is_empty() {
+            tracing::info!(?hashes, "programs left out of every frame (VICTORY_LEAVE_OUT)");
+        }
+        hashes
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn is_left_out(this: This) -> bool {
+    let hashes = left_out_hashes();
+    !hashes.is_empty()
+        && !this.is_null()
+        && pipeline(this)
+            .shaders
+            .iter()
+            .any(|shader| hashes.contains(&shader.hash))
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Shader hashes as printed in the pipeline diagnostics or `VICTORY_LEAVE_OUT`.
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')

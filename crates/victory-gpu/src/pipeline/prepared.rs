@@ -13,6 +13,26 @@ thread_local! { static LIVE: Cell<bool> = const { Cell::new(false) }; }
 
 static NATIVE: OnceLock<String> = OnceLock::new();
 static RESTORED: AtomicU64 = AtomicU64::new(0);
+static RESAVED: AtomicU64 = AtomicU64::new(0);
+
+fn loaded_took(took: std::time::Duration) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    static SUM_US: AtomicU64 = AtomicU64::new(0);
+    static MOST_US: AtomicU64 = AtomicU64::new(0);
+    let us = took.as_micros() as u64;
+    SUM_US.fetch_add(us, Ordering::Relaxed);
+    MOST_US.fetch_max(us, Ordering::Relaxed);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_multiple_of(256) {
+        tracing::info!(
+            n,
+            mean_ms = SUM_US.load(Ordering::Relaxed) as f64 / n as f64 / 1e3,
+            most_ms = MOST_US.swap(0, Ordering::Relaxed) as f64 / 1e3,
+            resaved = RESAVED.load(Ordering::Relaxed),
+            "prepared pipelines made from their blobs"
+        );
+    }
+}
 
 pub(super) fn with<T>(key: &str, f: impl FnOnce() -> T) -> T {
     let old = KEY.with_borrow_mut(|k| k.replace(key.to_owned()));
@@ -237,11 +257,35 @@ pub(super) fn pipeline(
         if file[32..64] != *blake3::hash(bytes).as_bytes() {
             return None;
         }
-        create(D3D12_CACHED_PIPELINE_STATE {
+        let began = std::time::Instant::now();
+        let made = create(D3D12_CACHED_PIPELINE_STATE {
             pCachedBlob: bytes.as_ptr().cast(),
             CachedBlobSizeInBytes: bytes.len(),
         })
-        .ok()
+        .ok();
+        let took = began.elapsed();
+        loaded_took(took);
+        if took >= std::time::Duration::from_millis(30)
+            && took < std::time::Duration::from_millis(super::library::SLOW_MS)
+            && let Some(pso) = &made
+            && let Ok(blob) = unsafe { pso.GetCachedBlob() }
+        {
+            let data = unsafe {
+                std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                )
+            };
+            if data.len() > bytes.len() / 2 {
+                if LIVE.get() {
+                    save_later(path.clone(), name, data.to_vec());
+                    RESAVED.fetch_add(1, Ordering::Relaxed);
+                } else if save(&path, name, data, true).is_ok() {
+                    RESAVED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        made
     };
     if let Ok(file) = std::fs::read(&path) {
         if let Some(pso) = load(&file) {
