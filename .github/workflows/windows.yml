@@ -46,6 +46,11 @@ jobs:
           cargo test --locked --package ${{ matrix.package }} --target x86_64-pc-windows-msvc -- --nocapture *> $log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            Get-Content $log -Tail 80 | ForEach-Object { Write-Output "::error file=.github/workflows/windows.yml::$($_)" }
+            $details = Select-String -Path $log -Pattern '(^test .+ FAILED$|^test result: FAILED|^failures:$|^---- .+ stdout ----$|^thread .+ panicked at|^error:|^Caused by:|^\s*error\[)' | Select-Object -First 20
+            if ($details) {
+              $details | ForEach-Object { Write-Output "::error file=.github/workflows/windows.yml::$($_.Line)" }
+            } else {
+              Get-Content $log -Tail 8 | ForEach-Object { Write-Output "::error file=.github/workflows/windows.yml::$($_)" }
+            }
             exit $code
           }
