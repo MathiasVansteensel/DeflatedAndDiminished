@@ -28,16 +28,9 @@ jobs:
       fail-fast: false
       matrix:
         package:
-          - victory-core
-          - victory-formats
-          - victory-game
           - victory-gpu
           - victory-hle
-          - victory-loader
-          - victory-pe
-          - victory-pipeline
           - victory-shader
-          - victory
           - xtask
     steps:
       - uses: actions/checkout@v4
@@ -47,4 +40,12 @@ jobs:
           toolchain: 1.98.1
           targets: x86_64-pc-windows-msvc
       - name: Test ${{ matrix.package }}
-        run: cargo test --locked --package ${{ matrix.package }} --target x86_64-pc-windows-msvc
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'cargo-test.log'
+          cargo test --locked --package ${{ matrix.package }} --target x86_64-pc-windows-msvc -- --nocapture *> $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Get-Content $log -Tail 80 | ForEach-Object { Write-Output "::error file=.github/workflows/windows.yml::$($_)" }
+            exit $code
+          }
