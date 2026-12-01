@@ -633,20 +633,31 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+#[cfg(windows)]
+fn parse_leave_out(value: Option<&str>, nvidia: bool) -> Vec<String> {
+    let value = value.unwrap_or(if nvidia {
+        "02384a60fda6f2d0,22338086ea4c5364"
+    } else {
+        ""
+    });
+    if value.trim() == "0" {
+        Vec::new()
+    } else {
+        parse_skip_hashes(value)
+    }
+}
+
 /// NVIDIA's two console defragmenter compute shaders have no useful work on the host and cost
 /// frame time; the fork leaves them out by default. Override with comma-separated shader hashes.
 #[cfg(windows)]
 fn left_out_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_LEAVE_OUT").unwrap_or_else(|_| {
-            if crate::host::host().is_some_and(|h| h.nvidia()) {
-                "02384a60fda6f2d0,22338086ea4c5364".to_owned()
-            } else {
-                String::new()
-            }
-        });
-        let hashes = parse_skip_hashes(&value);
+        let value = std::env::var("VICTORY_LEAVE_OUT").ok();
+        let hashes = parse_leave_out(
+            value.as_deref(),
+            crate::host::host().is_some_and(|h| h.nvidia()),
+        );
         if !hashes.is_empty() {
             tracing::info!(?hashes, "programs left out of every frame (VICTORY_LEAVE_OUT)");
         }
@@ -1090,7 +1101,22 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
+    #[test]
+    fn leave_out_defaults_and_override_are_deterministic() {
+        assert_eq!(
+            super::parse_leave_out(None, true),
+            ["02384a60fda6f2d0", "22338086ea4c5364"]
+        );
+        assert!(super::parse_leave_out(None, false).is_empty());
+        assert!(super::parse_leave_out(Some("0"), true).is_empty());
+        assert_eq!(
+            super::parse_leave_out(Some(" 0123456789ABCDEF, xyz "), true),
+            ["0123456789abcdef"]
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());

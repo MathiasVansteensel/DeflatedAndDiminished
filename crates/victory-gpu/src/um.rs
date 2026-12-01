@@ -242,9 +242,28 @@ unsafe impl Sync for Um {}
 
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
+static HOST_ADAPTER: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+/// The Vulkan device must match the D3D12 adapter the emulator selected.
+pub(crate) fn set_host_adapter(vendor: u32, device: u32) {
+    *HOST_ADAPTER.lock().unwrap_or_else(|e| e.into_inner()) = Some((vendor, device));
+}
 
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
+
+fn card_kept_for_host(vendor: u32, reached: u64) -> u64 {
+    std::env::var("VICTORY_UM_CARD_KEEP_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(
+            if vendor == NVIDIA { reached / 2 } else { CARD_KEPT_FOR_HOST },
+            |mb| mb << 20,
+        )
+}
+
+const AMD: u32 = 0x1002;
+const NVIDIA: u32 = 0x10de;
 
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
@@ -494,7 +513,7 @@ fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&at) })
 }
 
-fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
+fn card_memory(memory: &MemoryProperties, vendor: u32) -> Option<(u32, u64)> {
     let kinds = &memory.kinds[..memory.types as usize];
     let kind = kinds
         .iter()
@@ -510,7 +529,7 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     Some((
         kind as u32,
         reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
+            .saturating_sub(card_kept_for_host(vendor, reached))
             .max(CARD_FOR_TITLE_AT_LEAST),
     ))
 }
@@ -559,23 +578,43 @@ fn load() -> Option<Um> {
     let mut count = 8u32;
     let mut devices = [0usize; 8];
     unsafe { enumerate(instance, &mut count, devices.as_mut_ptr()) };
-    let mut picked = None;
+    let mut candidates = Vec::new();
     for &physical in &devices[..count as usize] {
         let mut p: DeviceProperties = unsafe { std::mem::zeroed() };
         unsafe { properties(physical, &mut p) };
-        if p.vendor == 0x1002 && p.kind == 2 {
-            picked = Some(physical);
-            break;
+        if matches!(p.vendor, AMD | NVIDIA) && p.kind == 2 {
+            candidates.push((physical, p.vendor, p.device));
         }
     }
-    let physical = picked?;
+    // Select the exact D3D12 adapter, not merely the first device of a vendor
+    // (hybrid systems can expose several cards to both APIs).
+    let hint = *HOST_ADAPTER.lock().unwrap_or_else(|e| e.into_inner());
+    let selected = if let Some((wanted_vendor, wanted_device)) = hint {
+        candidates
+            .iter()
+            .find(|&&(_, vendor, device)| vendor == wanted_vendor && device == wanted_device)
+            .copied()
+    } else {
+        candidates
+            .iter()
+            .find(|&&(_, vendor, _)| vendor == NVIDIA)
+            .or_else(|| candidates.iter().find(|&&(_, vendor, _)| vendor == AMD))
+            .copied()
+    };
+    let (physical, vendor, _) = selected?;
+    if vendor == NVIDIA {
+        tracing::warn!(
+            "native Windows NVIDIA alias-memory backend is not implemented; the NVIDIA fork's Vulkan layer requires Linux dma-buf/mremap"
+        );
+        return None;
+    }
     let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
     unsafe { memory_properties(physical, &mut memory) };
     let kinds = &memory.kinds[..memory.types as usize];
     let ram = kinds
         .iter()
         .position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)? as u32;
-    let vram = card_memory(&memory);
+    let vram = card_memory(&memory, vendor);
 
     let priority = 1.0f32;
     let queue = QueueCreateInfo {
@@ -657,7 +696,7 @@ fn load() -> Option<Um> {
     }
     if !lazy::probe(&um) || !lazy::probe_card(&um) {
         tracing::error!(
-            "unified memory: the driver does not map title pages on demand (not the RADV that setup.sh builds, or RADV_VUM_KEEP is not set)"
+            "unified memory: the selected Vulkan driver does not map title pages on demand (required alias-memory support is unavailable)"
         );
         return None;
     }
@@ -1089,10 +1128,19 @@ fn card_reaches(state: &State) {
 
 /// Title memory is the card's memory or the title does not run.
 pub fn require() {
+    // Create the D3D12 host device before the Vulkan device on NVIDIA. The host
+    // also probes UM during construction; `load` must not call `host()` back.
+    let host_is_nvidia = crate::host::host().is_some_and(|h| h.nvidia());
     if get().is_none() {
-        tracing::error!(
-            "unified memory is not there: this needs an AMD card with resizable BAR on and the RADV that setup.sh builds"
-        );
+        if host_is_nvidia {
+            tracing::error!(
+                "native Windows NVIDIA unified memory is not implemented: this build needs a Windows-supported alias-memory backend; the NVIDIA fork's dma-buf/mremap Vulkan layer is Linux-only"
+            );
+        } else {
+            tracing::error!(
+                "unified memory is not available: this needs an AMD discrete GPU with Resizable BAR and driver support for the RADV alias-memory interface"
+            );
+        }
         std::process::exit(1);
     }
 }

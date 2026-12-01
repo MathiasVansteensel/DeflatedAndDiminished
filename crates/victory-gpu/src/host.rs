@@ -789,6 +789,14 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Tell the Vulkan alias-memory backend which physical adapter D3D12
+        // selected; vendor-only matching is unsafe on hybrid/multi-GPU systems.
+        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            && let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+            && let Ok(desc) = adapter.GetDesc1()
+        {
+            crate::um::set_host_adapter(desc.VendorId, desc.DeviceId);
+        }
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);

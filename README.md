@@ -1,17 +1,101 @@
-# VIctory xmem
+# VIctory xmem — Windows + NVIDIA, with the Linux/AMD path retained
+
+A single source tree for [VIctory](https://github.com/Marvisak/VIctory), the
+Xbox Series X|S emulator. This branch combines newer upstream xmem work with
+the NVIDIA fork's shader translation, pipeline scheduling, prepared-blob,
+and 12 GB memory tunings. The Windows/MSVC code and NVIDIA tuning are being
+integrated, but the current NVIDIA unified-memory backend is **not yet
+implemented for native Windows**; see the platform limitation below before
+trying to run a game.
+
+No game files or proprietary FidelityFX SDK files are included. Bring your
+own game dump and any optional SDK files.
+
+## Windows + NVIDIA (RTX 4070 Ti target)
+
+**Runtime status: incomplete.** `scripts/build.ps1` builds the Windows
+executable, but that does not mean NVIDIA unified memory works. Upstream's
+Windows xmem path asks Vulkan for the RADV-specific `VkMemoryAliasInfoRADV`
+interface. The NVIDIA fork makes those calls work on Linux by shipping a
+Vulkan layer that depends on Linux `dma-buf`, `mremap`, and sparse-buffer
+binding. That layer is not a native Windows backend. The Windows NVIDIA
+runtime path must be implemented and validated before `--execute` can run
+reliably on an RTX 4070 Ti; the NVIDIA tuning in this tree is not proof of
+that backend. Until then, expect the executable's unified-memory preflight to
+reject a standard Windows NVIDIA driver.
+
+The Windows build instructions below are for compile/CI validation only; do
+not treat a successful build as a playable Windows/NVIDIA release.
+
+Build from a normal, non-elevated PowerShell session on Windows 10/11.
+Install Rust using rustup (the pinned version and `x86_64-pc-windows-msvc`
+target are selected by `rust-toolchain.toml`), Visual Studio Build Tools with
+the **Desktop development with C++** workload, and a Windows 10/11 SDK. Open
+a **Developer PowerShell for VS** so `cl.exe` and `link.exe` are available.
+Resizable BAR / Above 4G Decoding is a requirement for the eventual NVIDIA
+memory backend, but is not sufficient by itself. Do not use `--execute` as a
+runtime test until a native Windows alias-memory backend has been added.
+
+```powershell
+.\scripts\build.ps1
+.\scripts\play.ps1 -Exe 'D:\Games\YourGame\default.xbe'
+# Optional 4K FSR profile (requires the matching FidelityFX SDK DLL installed separately):
+.\scripts\play.ps1 -Exe 'D:\Games\YourGame\default.xbe' -Fsr4K balanced
+# Override settings without editing the script:
+.\scripts\play.ps1 -Exe 'D:\Games\YourGame\default.xbe' -More @{ VICTORY_PIPELINE_WORKERS='8' }
+```
+
+The optimized build uses `x86-64-v3` (AVX2); pass `-Portable` to
+`scripts/build.ps1` for a generic x86-64 build. Use `-Build diag` on both
+scripts to select the diagnostics profile. The first run may spend several
+minutes translating and warming pipelines; later runs reuse the pipeline and
+shader caches. `VICTORY_WARM=0` skips the upfront warm pass, trading faster
+startup for missing geometry and stutter while pipelines are created on first
+use. Keep the process non-elevated so the driver uses the normal per-user
+shader cache.
+
+The play script defaults are tuned for a 12 GB card: a 1,536 MiB texture
+pool, 9,216 MiB VRAM budget, 10 pipeline workers, 50 ms draw waits, 100 ms
+dispatch waits, a 120 s per-pipeline warm limit, and in-place BVH building.
+These are starting points rather than a guarantee for every game, driver, or
+background workload; override with `-More` or disable the builder with
+`-NoRayTracing`. The Windows/NVIDIA integration has not yet been benchmarked
+on an RTX 4070 Ti in this workspace, so no Windows frame-rate claim is made.
+The two NVIDIA decal-defragmenter shaders are left out by
+default because they spend frame time without useful host work. Set
+`VICTORY_LEAVE_OUT` to a comma-separated list of 16-digit shader hashes to
+replace that default, or set it to `0` to leave nothing out.
+
+| Setting | Windows/NVIDIA default | Effect |
+|---------|------------------------|--------|
+| `VICTORY_TEXTURE_POOL_MB` | `1536` | Upper bound for pooled textures; zero means unlimited. Beyond the cap, textures use individual allocations so empty pool blocks can return. |
+| `VICTORY_VRAM_BUDGET_MB` | `9216` | Budget-led choices use this card-memory budget instead of the system-reported one. |
+| `VICTORY_UM_CARD_KEEP_MB` | half of BAR-visible VRAM | Amount held back for the host; unset uses half the reachable card memory on NVIDIA. |
+| `VICTORY_PIPELINE_WORKERS` | `10` | Pipeline compiler workers, clamped to 1–16; quick requested pipelines retain workers ahead of known-slow compiles. |
+| `VICTORY_DRAW_WAIT_MS` / `VICTORY_DISPATCH_WAIT_MS` | `50` / `100` | Per-frame wait budgets; NVIDIA compiles many pipelines slowly, so draws/dispatches continue without them rather than stalling the frame. |
+| `VICTORY_WARM_LONGEST_S` | `120` | Timeout for one pipeline during warm-up; extend for very slow ray-traced shadow shaders. |
+| `VICTORY_LEAVE_OUT` | two NVIDIA hashes | Comma-separated shader hashes omitted each frame; set to `0` to disable the default list. |
+| `VICTORY_PAIR_MEET` | enabled | Pair-meeting fallback for wave64 shaders on 32-lane GPUs; setting `0` requires clearing the shader translation cache. |
+| `VICTORY_BVH_BUILDER` / `VICTORY_BVH_IN_PLACE` | `1` / `1` | Enables the title's BVH builder and places its memory in title addresses where possible. |
+| `VICTORY_DXIL` / `VICTORY_DXC` | newest Windows SDK tools when found | Optional DXIL validator DLL and compiler executable. |
+| `VICTORY_FIDELITYFX_DIR` | unset | Folder containing the user-supplied FidelityFX upscaler DLL for `VICTORY_FSR_4K`. |
+
+Caches and user configuration remain local; do not add game files, SDK DLLs,
+or generated caches to Git. The NVIDIA-specific Vulkan layer and Wine/Mesa
+patches from the Linux fork are not used by this native Windows build.
+
+## Linux + AMD status (upstream reference)
 
 [VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card.
 A patched RADV maps the title's memory straight into the GPU, the way the
 console shares it, so nothing is copied back and forth every frame.
-
-No game files in here. Bring your own dump.
 
 ## Status (2026-11-27)
 
 About 44 fps at 1080p (Series X profile, ray tracing off) on the one machine
 tested: Ryzen 9 5950X, 32 GB, RX 9070 XT, Arch, Wine 11.22.
 
-## Run
+## Linux/AMD run
 
 ```sh
 ./setup.sh
@@ -120,8 +204,10 @@ reference PNGs independently of a game installation.
 
 ## Credits
 
-[VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors,
-through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
+[VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors;
+upstream xmem work by [lobomfz](https://github.com/lobomfz/VIctory-xmem),
+and NVIDIA tuning work by [CrumbleCode](https://github.com/CrumbleCode/VIctory-xmem-Nvidia).
+The Linux/AMD lineage also includes [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
 [fxceless](https://github.com/fxceless/victory-fork),
 [DexNom](https://github.com/DexNom/VIctory),
 [Belobug](https://github.com/Belobug/VIctory-Belobug-AMD),
