@@ -5866,7 +5866,8 @@ mod tests {
         assert!(!now.contains(&20) && !now.contains(&21));
         assert!(now.contains(&22) && now.contains(&23));
         assert_eq!(q.census(2)[2], 0, "held slots do not wait for their memory");
-        // Due again at their frame, in the order they had.
+        // When room returns, they are due at once, in the order they had.
+        assert_eq!(q.room(101), 2);
         assert_eq!(q.due(101, 100), due);
         // Slot 21 is written again while held: due as written.
         q.written(21, 3, 0, false);

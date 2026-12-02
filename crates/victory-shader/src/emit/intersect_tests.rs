@@ -851,6 +851,7 @@ fn mask_operations_on_a_joined_number_give_the_number() {
         Err(ShaderError::Unsupported { what, .. }) => assert_eq!(what, lower::MASK_ELSEWHERE),
         other => panic!("{:?}", other.map(|_| ())),
     }
+    lower::set_thread_max_wave(None);
     let (shader, _) = lower::with_mask_ops_on_numbers(|| build_compute_shader(&native(&words)))
         .expect("the program lowers");
     let _one = super::valu_tests::ONE_AT_A_TIME
