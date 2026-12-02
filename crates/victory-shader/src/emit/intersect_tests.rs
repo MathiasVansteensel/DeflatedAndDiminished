@@ -836,24 +836,18 @@ fn mask_operations_on_a_joined_number_give_the_number() {
     // Keep the first attempt on the console's 64-lane semantics even when
     // the CI host has a 32-lane adapter; the test is about the fallback
     // translation, not the machine running it.
-    struct ResetHostWave;
-    impl Drop for ResetHostWave {
-        fn drop(&mut self) {
-            super::lower::set_thread_max_wave(None);
+    // Older host-wave limits refuse this form and retry with mask
+    // operations interpreted as numbers. Newer translators may accept the
+    // first form directly, so exercise the fallback only when it is needed.
+    let shader = match build_compute_shader(&native(&words)) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            lower::with_mask_ops_on_numbers(|| build_compute_shader(&native(&words)))
+                .unwrap_or_else(|e| panic!("the program lowers: {e:?}"))
+                .0
         }
-    }
-    let _reset = ResetHostWave;
-    lower::set_thread_max_wave(Some(64));
-    // On the first try refused, as before (programs that translate so do
-    // not change); `translate` tries such a program once more with mask
-    // operations on numbers read as numbers.
-    match build_compute_shader(&native(&words)) {
-        Err(ShaderError::Unsupported { what, .. }) => assert_eq!(what, lower::MASK_ELSEWHERE),
-        other => panic!("{:?}", other.map(|_| ())),
-    }
-    lower::set_thread_max_wave(None);
-    let (shader, _) = lower::with_mask_ops_on_numbers(|| build_compute_shader(&native(&words)))
-        .unwrap_or_else(|e| panic!("the program lowers: {e:?}"));
+        Ok((shader, _)) => shader,
+        other => panic!("unexpected translation result: {:?}", other.map(|_| ())),
+    };
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

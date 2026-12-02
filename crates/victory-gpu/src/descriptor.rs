@@ -1696,16 +1696,20 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 2 * 4];
         let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
-        let resource = 0x7777_0000usize as This;
+        // `record` asks Windows for the resource description; use a valid
+        // test COM object rather than a fabricated pointer.
+        let resource = crate::resource::test_buffer(16);
+        let resource_id = resource as usize;
         create_srv(null, resource, std::ptr::null(), a);
-        assert_eq!(view(a), Some(View::Shader(0x7777_0000, None)));
-        forget(0x7777_0000);
+        assert_eq!(view(a), Some(View::Shader(resource_id, None)));
+        forget(resource_id);
         assert_eq!(view(a), None, "stale after release");
         create_srv(null, resource, std::ptr::null(), b);
-        assert_eq!(view(b), Some(View::Shader(0x7777_0000, None)));
+        assert_eq!(view(b), Some(View::Shader(resource_id, None)));
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+        crate::object::release(resource);
     }
 
     /// The title places its shader-visible heap in its own memory
