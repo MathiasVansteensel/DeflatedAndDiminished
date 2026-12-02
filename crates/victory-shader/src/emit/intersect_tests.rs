@@ -833,6 +833,17 @@ fn mask_operations_on_a_joined_number_give_the_number() {
         0x8003_0115, // buffer_store_dword v1, v21, s[12:15], 0 offen
         0xBF81_0000, // s_endpgm
     ];
+    // Keep the first attempt on the console's 64-lane semantics even when
+    // the CI host has a 32-lane adapter; the test is about the fallback
+    // translation, not the machine running it.
+    struct ResetHostWave;
+    impl Drop for ResetHostWave {
+        fn drop(&mut self) {
+            super::lower::set_thread_max_wave(None);
+        }
+    }
+    let _reset = ResetHostWave;
+    lower::set_thread_max_wave(Some(64));
     // On the first try refused, as before (programs that translate so do
     // not change); `translate` tries such a program once more with mask
     // operations on numbers read as numbers.

@@ -1407,7 +1407,7 @@ fn off_elements(offset: u64, stride: u32, raw: bool, element: u64, has_raw_twins
     }
 }
 
-pub(crate) const RAW_ALIGN: u64 = 4;
+pub(crate) const RAW_ALIGN: u64 = 16;
 
 /// Whether `view` has a raw twin when its host slot is made:
 /// a buffer view or a constant buffer's.

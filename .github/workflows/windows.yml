@@ -24,6 +24,9 @@ jobs:
 
   test:
     runs-on: windows-latest
+    env:
+      # Unit tests use synthetic key input; don't replace it with raw OS input.
+      VICTORY_NATIVE_INPUT: '0'
     strategy:
       fail-fast: false
       matrix:
