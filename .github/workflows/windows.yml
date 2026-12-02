@@ -34,7 +34,14 @@ jobs:
         # Windows image has no supported adapter. The workspace check still
         # compiles victory-gpu for this target.
         package:
+          - victory
+          - victory-core
+          - victory-formats
+          - victory-game
           - victory-hle
+          - victory-loader
+          - victory-pe
+          - victory-pipeline
           - victory-shader
           - xtask
     steps:
