@@ -3203,6 +3203,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let Ok(list) = host.new_list() else {
             return;
         };
+        let tracks_software_state = list.list.precise().is_none();
         let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
         const KIND_DISPATCH: u32 = 2;
         const STRIDE: u32 = 12;
@@ -3257,10 +3258,12 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             for (groups, src) in windows.iter().zip(&sources) {
                 let spec = (KIND_DISPATCH, STEP, groups.len() as u32);
                 let scratch = bound_ahead(&list, (src, 0), spec).unwrap();
-                assert_eq!(
-                    list.indirect_state(&scratch),
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-                );
+                if tracks_software_state {
+                    assert_eq!(
+                        list.indirect_state(&scratch),
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                    );
+                }
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
