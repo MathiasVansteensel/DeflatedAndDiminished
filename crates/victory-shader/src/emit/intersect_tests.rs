@@ -853,7 +853,7 @@ fn mask_operations_on_a_joined_number_give_the_number() {
     }
     lower::set_thread_max_wave(None);
     let (shader, _) = lower::with_mask_ops_on_numbers(|| build_compute_shader(&native(&words)))
-        .expect("the program lowers");
+        .unwrap_or_else(|e| panic!("the program lowers: {e:?}"));
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

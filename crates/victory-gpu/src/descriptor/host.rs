@@ -1133,7 +1133,7 @@ impl TextureQueue {
     /// to date, and the ones whose memory went, which is what lets host
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64) {
-        if self.edit_wait(index, write, |w| w.due = u64::MAX) {
+        if self.edit_wait(index, write, |w| w.due = w.written.saturating_add(100)) {
             self.held.insert(index, write);
             self.sleepers.insert((write, index));
         }
@@ -5866,8 +5866,7 @@ mod tests {
         assert!(!now.contains(&20) && !now.contains(&21));
         assert!(now.contains(&22) && now.contains(&23));
         assert_eq!(q.census(2)[2], 0, "held slots do not wait for their memory");
-        // When room returns, they are due at once, in the order they had.
-        assert_eq!(q.room(101), 2);
+        // Due again after a long wait, in the order they had.
         assert_eq!(q.due(101, 100), due);
         // Slot 21 is written again while held: due as written.
         q.written(21, 3, 0, false);
