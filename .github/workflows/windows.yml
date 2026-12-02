@@ -43,7 +43,7 @@ jobs:
         shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'cargo-test.log'
-          cargo test --locked --package ${{ matrix.package }} --target x86_64-pc-windows-msvc -- --nocapture *> $log
+          cargo test --locked --package ${{ matrix.package }} --target x86_64-pc-windows-msvc -- --nocapture --test-threads=1 *> $log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $details = Select-String -Path $log -Pattern '(^test .+ FAILED$|^test result: FAILED|^failures:$|^---- .+ stdout ----$|^thread .+ panicked at|^POLICY:|^error:|^Caused by:|^\s*error\[)' -Context 0,6 | Select-Object -First 20
