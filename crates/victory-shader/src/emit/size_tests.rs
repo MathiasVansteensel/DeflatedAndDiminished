@@ -340,6 +340,16 @@ fn the_record_count_of_a_structured_buffer_read_by_index() {
 /// counter back with a store of one channel, 16 bits wide.
 #[test]
 fn a_counter_texture_is_set_by_a_store_of_one_channel() {
+    struct RestoreHostWave;
+    impl Drop for RestoreHostWave {
+        fn drop(&mut self) {
+            lower::set_thread_max_wave(None);
+        }
+    }
+    let _restore = RestoreHostWave;
+    // Host::new can set a runner-specific adapter limit in the process;
+    // these translator assertions should not depend on which adapter exists.
+    lower::set_thread_max_wave(Some(64));
     let program = |store: [u32; 2], value: u32| {
         let words = [
             0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0

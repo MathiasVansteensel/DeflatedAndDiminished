@@ -2813,6 +2813,11 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let Ok(list) = host.new_list() else {
             return;
         };
+        // The precise command-list interface tracks barriers natively;
+        // this test checks the software state used by the fallback path.
+        if list.list.precise().is_some() {
+            return;
+        }
         let Some((src_buf, src_ptr)) = host.shared_buffer(256 << 10) else {
             return;
         };
