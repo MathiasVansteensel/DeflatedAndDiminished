@@ -30,8 +30,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # GPU runtime tests need a hardware-backed Windows runner; the hosted
+        # Windows image has no supported adapter. The workspace check still
+        # compiles victory-gpu for this target.
         package:
-          - victory-gpu
           - victory-hle
           - victory-shader
           - xtask
@@ -46,7 +48,7 @@ jobs:
         shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'cargo-test.log'
-          cargo test --locked --package ${{ matrix.package }} --target x86_64-pc-windows-msvc -- --nocapture --test-threads=1 --skip kernel_reads_into_guarded_blocks_after_opening *> $log
+          cargo test --locked --package ${{ matrix.package }} --target x86_64-pc-windows-msvc -- --nocapture --test-threads=1 *> $log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $tail = (Get-Content -Path $log -Tail 80) -join "`n"
