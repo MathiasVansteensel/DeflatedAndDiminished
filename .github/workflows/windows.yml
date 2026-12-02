@@ -46,11 +46,22 @@ jobs:
           cargo test --locked --package ${{ matrix.package }} --target x86_64-pc-windows-msvc -- --nocapture *> $log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            $details = Select-String -Path $log -Pattern '(^test .+ FAILED$|^test result: FAILED|^failures:$|^---- .+ stdout ----$|^thread .+ panicked at|^error:|^Caused by:|^\s*error\[)' | Select-Object -First 20
+            $details = Select-String -Path $log -Pattern '(^test .+ FAILED$|^test result: FAILED|^failures:$|^---- .+ stdout ----$|^thread .+ panicked at|^POLICY:|^error:|^Caused by:|^\s*error\[)' -Context 0,6 | Select-Object -First 20
             if ($details) {
-              $details | ForEach-Object { Write-Output "::error file=.github/workflows/windows.yml::$($_.Line)" }
+              $details | ForEach-Object {
+                Write-Output "::error file=.github/workflows/windows.yml::$($_.Line)"
+                $_.Context.PostContext | ForEach-Object { Write-Output "::error file=.github/workflows/windows.yml::$($_)" }
+              }
             } else {
               Get-Content $log -Tail 8 | ForEach-Object { Write-Output "::error file=.github/workflows/windows.yml::$($_)" }
             }
             exit $code
           }
+      - name: Upload failed test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-log-${{ matrix.package }}
+          path: ${{ runner.temp }}/cargo-test.log
+          if-no-files-found: ignore
+          retention-days: 3
