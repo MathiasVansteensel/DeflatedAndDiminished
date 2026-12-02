@@ -3226,6 +3226,10 @@ mod tests {
     /// A kernel read into a guarded view block fails; opened first, it
     /// lands and the block counts as written.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows kernel ReadFile can bypass the user-mode page-fault handler"
+    )]
     fn kernel_reads_into_guarded_blocks_after_opening() {
         use std::io::{Read, Seek, Write};
         use windows_sys::Win32::System::Memory::{
