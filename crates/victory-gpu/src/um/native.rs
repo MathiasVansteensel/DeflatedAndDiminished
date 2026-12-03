@@ -13,8 +13,8 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER,
     MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
-    MapViewOfFile, MapViewOfFile3, PAGE_READWRITE, VirtualQuery,
-    UnmapViewOfFile, UnmapViewOfFile2,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFile3, PAGE_READWRITE,
+    VirtualQuery, UnmapViewOfFile, UnmapViewOfFile2,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -167,7 +167,11 @@ pub(crate) fn enable() -> bool {
         }
     };
     if address != 0 {
-        unsafe { UnmapViewOfFile(address as *const c_void) };
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: address as *mut c_void,
+            });
+        }
     }
     unsafe { windows_sys::Win32::Foundation::CloseHandle(mapping) };
     if !section_probe {
@@ -313,7 +317,11 @@ fn close_pool(pool: Pool) {
     drop(pool.buffer);
     drop(pool.heap);
     if pool.window != 0 {
-        unsafe { UnmapViewOfFile(pool.window as *const c_void) };
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: pool.window as *mut c_void,
+            });
+        }
     }
     if !pool.mapping.is_null() {
         unsafe { windows_sys::Win32::Foundation::CloseHandle(pool.mapping) };
