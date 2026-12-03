@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12Heap, ID3D12Resource};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER,
-    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
+    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
     MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS,
     PAGE_READWRITE, VirtualProtect, VirtualQuery, UnmapViewOfFile, UnmapViewOfFile2,
 };
@@ -396,8 +396,29 @@ pub(crate) fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) 
         {
             return false;
         }
-        if section_backed && info.State != MEM_RESERVE {
-            return false;
+        if section_backed {
+            if info.State != MEM_RESERVE {
+                return false;
+            }
+            let region_end = (info.BaseAddress as usize).checked_add(info.RegionSize);
+            if !region_end.is_some_and(|end| page.checked_add(PAGE).is_some_and(|want| want <= end)) {
+                return false;
+            }
+            // MapViewOfFile3(MEM_REPLACE_PLACEHOLDER) requires the view and
+            // placeholder to match exactly. Split larger title reservations
+            // into one-page placeholders before replacing each page.
+            if info.BaseAddress as usize != page || info.RegionSize != PAGE {
+                let split = unsafe {
+                    VirtualFree(
+                        page as *mut c_void,
+                        PAGE,
+                        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                    )
+                } != 0;
+                if !split {
+                    return false;
+                }
+            }
         }
         if !section_backed {
             let region_end = (info.BaseAddress as usize).checked_add(info.RegionSize);
@@ -701,11 +722,39 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Windows D3D12 NVIDIA hardware"]
-    fn d3d12_can_open_pagefile_memory() {
+    #[ignore = "requires NVIDIA D3D12 hardware and VICTORY_EXPERIMENTAL_NATIVE_UM=1"]
+    fn section_aliases_share_cpu_bytes_and_have_gpu_mapping() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2, VirtualFree,
+        };
+
+        const PAGE: usize = 64 << 10;
         assert!(enable());
-        let (id, base) = pool(64 * 1024, false, true).unwrap();
-        assert_ne!(base, 0);
+        let (id, base) = pool((2 * PAGE) as u64, false, true).unwrap();
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize
+        };
+        assert_ne!(at, 0);
+
+        let first = 0x5a71_4c20_d3e8_9b06u64;
+        unsafe { (base as *mut u64).write_volatile(first) };
+        assert!(map(id, 0, 2 * PAGE, at, 3));
+        assert_eq!(unsafe { (at as *const u64).read_volatile() }, first);
+        let second = 0x9142_6e8b_03dc_f75au64;
+        unsafe { ((at + PAGE) as *mut u64).write_volatile(second) };
+        assert_eq!(unsafe { ((base + PAGE) as *const u64).read_volatile() }, second);
+        assert!(resolve(at, 2 * PAGE).is_some());
+        assert!(gpu_at(at, 2 * PAGE).is_some());
+        assert!(unmap(at, 2 * PAGE));
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
         pool_gone(id);
     }
 }
