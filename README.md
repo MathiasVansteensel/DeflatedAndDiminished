@@ -3,47 +3,61 @@
 A single source tree for [VIctory](https://github.com/Marvisak/VIctory), the
 Xbox Series X|S emulator. This branch combines newer upstream xmem work with
 the NVIDIA fork's shader translation, pipeline scheduling, prepared-blob,
-and 12 GB memory tunings. The Windows/MSVC code and NVIDIA tuning are being
-integrated, but the current NVIDIA unified-memory backend is **not yet
-implemented for native Windows**; see the platform limitation below before
-trying to run a game.
+and 12 GB memory tunings. The Windows/MSVC code and NVIDIA tuning are being integrated. A native
+D3D12/Win32 fallback is under development, but it is **not a validated or
+usable Windows/NVIDIA backend**; see the status below. Do not use this branch
+to run a game expecting GPU-visible title memory.
 
 No game files or proprietary FidelityFX SDK files are included. Bring your
 own game dump and any optional SDK files.
 
 ## Windows + NVIDIA (RTX 4070 Ti target)
 
-**Runtime status: incomplete.** `scripts/build.ps1` builds the Windows
-executable, but that does not mean NVIDIA unified memory works. Upstream's
-Windows xmem path asks Vulkan for the RADV-specific `VkMemoryAliasInfoRADV`
-interface. The NVIDIA fork makes those calls work on Linux by shipping a
-Vulkan layer that depends on Linux `dma-buf`, `mremap`, and sparse-buffer
-binding. That layer is not a native Windows backend. The Windows NVIDIA
-runtime path must be implemented and validated before `--execute` can run
-reliably on an RTX 4070 Ti; the NVIDIA tuning in this tree is not proof of
-that backend. Until then, expect the executable's unified-memory preflight to
-reject a standard Windows NVIDIA driver.
+**Runtime status: backend work in progress; not supported for gameplay.** The
+working tree contains an uncompiled D3D12/Win32 fallback experiment for NVIDIA
+using pagefile-backed sections and `ID3D12Device13::OpenExistingHeapFromAddress1`.
+The native path is being changed to open each XMem section/private backing as
+a D3D12 heap and resolve title aliases to that backing's GPU virtual address,
+rather than opening the emulator's enormous sparse title-address reservation.
+This is still an unvalidated prototype: per-pool resource creation, alias-range
+resolution, texture placements, descriptor-record paths, and resource lifetime
+need Windows compilation and NVIDIA hardware tests. It is disabled by default
+(activation requires explicit opt-in via `VICTORY_EXPERIMENTAL_NATIVE_UM=1`);
+do not enable it or use it for gameplay. It does not use the Linux NVIDIA
+fork's Vulkan layer, `dma-buf`, `mremap`, or RADV-private
+`VkMemoryAliasInfoRADV` interface.
 
-The Windows build instructions below are for compile/CI validation only; do
-not treat a successful build as a playable Windows/NVIDIA release.
+D3D12 GPU upload heaps are not currently used as a substitute for unified
+memory: they do not by themselves expose their backing at the emulator's
+existing XMem virtual addresses, and D3D12 documents CPU-accessible heaps as
+ineligible for shared-heap flags. See Microsoft's [GPU Upload Heaps
+specification](https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html)
+and [Shared Heaps documentation](https://learn.microsoft.com/en-us/windows/win32/direct3d12/shared-heaps).
+
+No Windows compilation, NVIDIA hardware test, or gameplay validation has been
+performed for this work-in-progress. The successful hosted Windows CI run only
+covers the configured non-GPU package tests; it is not evidence that this
+fallback compiles or that Windows/NVIDIA gameplay works. Retain the AMD/Linux
+path and do not treat this branch as a playable Windows/NVIDIA release until
+the fallback is compiled, semantics are verified, and the target hardware is
+tested.
 
 Build from a normal, non-elevated PowerShell session on Windows 10/11.
 Install Rust using rustup (the pinned version and `x86_64-pc-windows-msvc`
 target are selected by `rust-toolchain.toml`), Visual Studio Build Tools with
 the **Desktop development with C++** workload, and a Windows 10/11 SDK. Open
 a **Developer PowerShell for VS** so `cl.exe` and `link.exe` are available.
-Resizable BAR / Above 4G Decoding is a requirement for the eventual NVIDIA
-memory backend, but is not sufficient by itself. Do not use `--execute` as a
-runtime test until a native Windows alias-memory backend has been added.
+Resizable BAR / Above 4G Decoding are useful for GPU memory paths but do not
+resolve the current backend gaps. Do not launch a game on the assumption that
+this experimental code is safe or playable.
 
 ```powershell
 .\scripts\build.ps1
-.\scripts\play.ps1 -Exe 'D:\Games\YourGame\default.xbe'
-# Optional 4K FSR profile (requires the matching FidelityFX SDK DLL installed separately):
-.\scripts\play.ps1 -Exe 'D:\Games\YourGame\default.xbe' -Fsr4K balanced
-# Override settings without editing the script:
-.\scripts\play.ps1 -Exe 'D:\Games\YourGame\default.xbe' -More @{ VICTORY_PIPELINE_WORKERS='8' }
 ```
+
+This build command is for compilation checks only; do not launch the produced
+executable on Windows/NVIDIA while the native memory backend remains
+unvalidated.
 
 The optimized build uses `x86-64-v3` (AVX2); pass `-Portable` to
 `scripts/build.ps1` for a generic x86-64 build. Use `-Build diag` on both

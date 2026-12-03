@@ -10,6 +10,7 @@ use windows_sys::Win32::System::Memory as mem;
 use crate::inplace::Placed;
 
 mod cpu_reservation;
+pub(crate) mod native;
 pub mod lazy;
 pub(crate) mod residency;
 pub use residency::window_on_card;
@@ -328,6 +329,16 @@ fn mark(map: &[AtomicU64], at: usize, len: usize, on: bool) {
     }
 }
 
+/// Bookkeeping for the native D3D12/section backend. It exposes system-memory
+/// pages to the host GPU but never claims that those pages are resident VRAM.
+pub(crate) fn native_mark(at: usize, len: usize, on: bool) {
+    if at < SPACE.0 || at.saturating_add(len) > SPACE.1 {
+        return;
+    }
+    mark(&COVER, at, len, on);
+    mark(&SHOWN, at, len, on);
+}
+
 fn marked(map: &[AtomicU64], at: usize, len: usize) -> impl Iterator<Item = bool> + '_ {
     pages(at, len.max(1)).map(|page| map[page / 64].load(Ordering::Acquire) & 1 << (page % 64) != 0)
 }
@@ -377,6 +388,12 @@ pub(crate) fn covers(at: u64, len: u64) -> bool {
 }
 
 pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
+    if native::active() {
+        let gpu = native::gpu_at(usize::try_from(at).ok()?, usize::try_from(len).ok()?)?;
+        lazy::want(at as usize, len as usize);
+        residency::heat(at as usize, len as usize);
+        return Some(gpu);
+    }
     if !covers(at, len) {
         return None;
     }
@@ -405,6 +422,9 @@ pub(crate) fn mirror_at(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
 }
 
 pub(crate) fn mirror_over(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    if native::active() {
+        return native::mirror_at(usize::try_from(at).ok()?, usize::try_from(len).ok()?);
+    }
     if at < SPACE.0 as u64 || at.saturating_add(len) > SPACE.1 as u64 {
         return None;
     }
@@ -431,7 +451,7 @@ pub(crate) fn mirror_over(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
 
 pub(crate) fn mirrors() -> Vec<(usize, ID3D12Resource, u64)> {
     let Some(um) = get() else {
-        return Vec::new();
+        return native::mirrors();
     };
     let state = um.state();
     state
@@ -448,6 +468,9 @@ pub(crate) fn mirrors() -> Vec<(usize, ID3D12Resource, u64)> {
 }
 
 pub(crate) fn mirror_wanted() {
+    if native::active() {
+        return;
+    }
     let missing = WANTED.load(Ordering::Acquire) & !MIRRORED.load(Ordering::Acquire);
     if missing == 0 {
         return;
@@ -469,7 +492,9 @@ pub(crate) fn mirror_wanted() {
 pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const REACH: usize = 0xE000_0000;
-    get()?;
+    if !native::active() {
+        get()?;
+    }
     let (lowest, highest) = if card {
         (REACH, SPACE.1)
     } else {
@@ -1128,9 +1153,13 @@ fn card_reaches(state: &State) {
 
 /// Title memory is the card's memory or the title does not run.
 pub fn require() {
-    // Create the D3D12 host device before the Vulkan device on NVIDIA. The host
-    // also probes UM during construction; `load` must not call `host()` back.
+    // NVIDIA's native Windows fallback uses D3D12's in-place host-memory
+    // heaps and Win32 section aliases. It does not require the Linux NVIDIA
+    // Vulkan layer or the RADV alias extension.
     let host_is_nvidia = crate::host::host().is_some_and(|h| h.nvidia());
+    if host_is_nvidia && native::enable() {
+        return;
+    }
     if get().is_none() {
         if host_is_nvidia {
             tracing::error!(
@@ -1146,7 +1175,9 @@ pub fn require() {
 }
 
 pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
-    let um = get()?;
+    let Some(um) = get() else {
+        return native::pool(bytes, combined, paged);
+    };
     let paged = paged && um.paging();
     let (memory, window, vram) = if paged {
         let (window, card) = um.paged_memory(bytes, combined)?;
@@ -1191,7 +1222,9 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
 }
 
 pub fn pool_to_card(id: u32) -> Option<usize> {
-    let um = get()?;
+    let Some(um) = get() else {
+        return native::pool_to_card(id);
+    };
     let mut state = um.state();
     let pool = state.pools.get_mut(id as usize)?.as_mut()?;
     if pool.vram || pool.dead || pool.views != 0 {
@@ -1257,6 +1290,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
 
 pub fn pool_gone(id: u32) {
     let Some(um) = get() else {
+        native::pool_gone(id);
         return;
     };
     let mut state = um.state();
@@ -1285,6 +1319,13 @@ pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
 
 fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
     let Some(um) = get() else {
+        if native::active() {
+            let shown = native::map(id, offset, len, at);
+            if shown {
+                crate::texture::ledger::shown(at, len, id, offset);
+            }
+            return shown;
+        }
         return false;
     };
     let mut state = um.state();
@@ -1399,6 +1440,14 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
 
 pub fn unalias(at: usize, len: usize) -> bool {
     let Some(um) = get() else {
+        if native::active() {
+            let done = native::unmap(at, len);
+            if done {
+                crate::texture::ledger::hidden(at, len);
+                STATS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            return done;
+        }
         return false;
     };
     let mut state = um.state();
@@ -1518,6 +1567,12 @@ pub(crate) fn card_bytes(at: usize, len: usize) -> usize {
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn mirrored_at(at: u64, len: u64) -> bool {
+    if native::active() {
+        return usize::try_from(at)
+            .ok()
+            .zip(usize::try_from(len).ok())
+            .is_some_and(|(at, len)| native::resolve(at, len).is_some());
+    }
     if !covers(at, len) {
         return false;
     }
@@ -1748,6 +1803,15 @@ fn mirrored(chunk: usize) -> Option<(ID3D12Heap, ID3D12Resource, u64)> {
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if cpu_ask(start, len, "placed buffer") {
         return None;
+    }
+    if native::active() {
+        let placed = native::place_for(
+            usize::try_from(start).ok()?,
+            usize::try_from(len).ok()?,
+            window,
+        )?;
+        STATS[6].fetch_add(1, Ordering::Relaxed);
+        return Some(placed);
     }
     if !REFUSED.load(Ordering::Acquire) && covers(start, len) {
         let chunk = (start as usize - SPACE.0) / STRIDE;
