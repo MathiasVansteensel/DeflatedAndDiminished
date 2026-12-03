@@ -450,8 +450,11 @@ pub(crate) fn mirror_over(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
 }
 
 pub(crate) fn mirrors() -> Vec<(usize, ID3D12Resource, u64)> {
-    let Some(um) = get() else {
+    if native::active() {
         return native::mirrors();
+    }
+    let Some(um) = get() else {
+        return Vec::new();
     };
     let state = um.state();
     state
@@ -1175,8 +1178,11 @@ pub fn require() {
 }
 
 pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
-    let Some(um) = get() else {
+    if native::active() {
         return native::pool(bytes, combined, paged);
+    }
+    let Some(um) = get() else {
+        return None;
     };
     let paged = paged && um.paging();
     let (memory, window, vram) = if paged {
@@ -1222,9 +1228,10 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
 }
 
 pub fn pool_to_card(id: u32) -> Option<usize> {
-    let Some(um) = get() else {
+    if native::active() {
         return native::pool_to_card(id);
-    };
+    }
+    let um = get()?;
     let mut state = um.state();
     let pool = state.pools.get_mut(id as usize)?.as_mut()?;
     if pool.vram || pool.dead || pool.views != 0 {
@@ -1289,8 +1296,11 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
 }
 
 pub fn pool_gone(id: u32) {
-    let Some(um) = get() else {
+    if native::active() {
         native::pool_gone(id);
+        return;
+    }
+    let Some(um) = get() else {
         return;
     };
     let mut state = um.state();
@@ -1318,14 +1328,14 @@ pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
 }
 
 fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
-    let Some(um) = get() else {
-        if native::active() {
-            let shown = native::map(id, offset, len, at);
-            if shown {
-                crate::texture::ledger::shown(at, len, id, offset);
-            }
-            return shown;
+    if native::active() {
+        let shown = native::map(id, offset, len, at);
+        if shown {
+            crate::texture::ledger::shown(at, len, id, offset);
         }
+        return shown;
+    }
+    let Some(um) = get() else {
         return false;
     };
     let mut state = um.state();
@@ -1439,15 +1449,15 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
 }
 
 pub fn unalias(at: usize, len: usize) -> bool {
-    let Some(um) = get() else {
-        if native::active() {
-            let done = native::unmap(at, len);
-            if done {
-                crate::texture::ledger::hidden(at, len);
-                STATS[3].fetch_add(1, Ordering::Relaxed);
-            }
-            return done;
+    if native::active() {
+        let done = native::unmap(at, len);
+        if done {
+            crate::texture::ledger::hidden(at, len);
+            STATS[3].fetch_add(1, Ordering::Relaxed);
         }
+        return done;
+    }
+    let Some(um) = get() else {
         return false;
     };
     let mut state = um.state();
@@ -1484,6 +1494,10 @@ fn want_visible(state: &State, at: usize, len: usize) {
 }
 
 pub fn span(at: usize, len: usize) {
+    if native::active() {
+        native::span(at, len);
+        return;
+    }
     let Some(um) = get() else {
         return;
     };
@@ -1499,6 +1513,10 @@ pub fn span(at: usize, len: usize) {
 }
 
 pub fn span_gone(at: usize) {
+    if native::active() {
+        native::span_gone(at);
+        return;
+    }
     let Some(um) = get() else {
         return;
     };
@@ -1681,6 +1699,9 @@ pub(crate) fn reach(at: u64) -> u64 {
 }
 
 pub fn refuse() {
+    if native::active() {
+        return;
+    }
     let Some(um) = get() else {
         return;
     };

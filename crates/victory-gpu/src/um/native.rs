@@ -41,6 +41,7 @@ unsafe impl Send for Pool {}
 struct State {
     pools: Vec<Option<Pool>>,
     views: BTreeMap<usize, (usize, usize, u64, bool)>, // base -> (bytes, pool, offset, section-map)
+    spans: BTreeMap<usize, usize>,
 }
 
 // SAFETY: state is always accessed under its mutex; D3D12 device objects are
@@ -55,6 +56,7 @@ fn state() -> &'static Mutex<State> {
         Mutex::new(State {
             pools: Vec::new(),
             views: BTreeMap::new(),
+            spans: BTreeMap::new(),
         })
     })
 }
@@ -291,6 +293,27 @@ pub(crate) fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usiz
 
 pub(crate) fn pool_to_card(_: u32) -> Option<usize> {
     None
+}
+
+pub(crate) fn span(at: usize, len: usize) {
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .spans
+        .insert(at, len);
+}
+
+pub(crate) fn span_gone(at: usize) {
+    let len = state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .spans
+        .remove(&at)
+        .unwrap_or_default();
+    if len != 0 {
+        super::lazy::released(at, len);
+        crate::memory::let_go(at, len);
+    }
 }
 
 pub(crate) fn pool_gone(id: u32) {
