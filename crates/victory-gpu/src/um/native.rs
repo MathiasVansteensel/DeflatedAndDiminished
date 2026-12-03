@@ -13,8 +13,8 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER,
     MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
-    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFile3, PAGE_READWRITE,
-    VirtualQuery, UnmapViewOfFile, UnmapViewOfFile2,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS,
+    PAGE_READWRITE, VirtualProtect, VirtualQuery, UnmapViewOfFile, UnmapViewOfFile2,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -352,7 +352,7 @@ fn close_pool(pool: Pool) {
 
 /// Bind title pages to a physical-page section. Keep mappings page-granular:
 /// XMem can later replace or release only part of a previously bound run.
-pub(crate) fn map(id: u32, offset: u64, len: usize, at: usize) -> bool {
+pub(crate) fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
     const PAGE: usize = 64 << 10;
     if !active()
         || len == 0
@@ -372,13 +372,15 @@ pub(crate) fn map(id: u32, offset: u64, len: usize, at: usize) -> bool {
         return false;
     };
     let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(pool)) = state.pools.get_mut(id as usize) else {
-        return false;
+    let (section_backed, mapping, has_buffer) = {
+        let Some(Some(pool)) = state.pools.get(id as usize) else {
+            return false;
+        };
+        if pool.dead || offset_end > pool.bytes {
+            return false;
+        }
+        (!pool.mapping.is_null(), pool.mapping, pool.buffer.is_some())
     };
-    if pool.dead || offset_end > pool.bytes {
-        return false;
-    }
-    let section_backed = !pool.mapping.is_null();
     for page in (at..address_end).step_by(PAGE) {
         if state.views.contains_key(&page) {
             return false;
@@ -406,12 +408,15 @@ pub(crate) fn map(id: u32, offset: u64, len: usize, at: usize) -> bool {
             }
         }
     }
-    if !section_backed && pool.buffer.is_none() {
+    if !section_backed && !has_buffer {
         let Some(host) = crate::host::host() else {
             return false;
         };
         match open_backing(&host.device, at, len) {
             Ok((heap, buffer, gpu)) => {
+                let Some(Some(pool)) = state.pools.get_mut(id as usize) else {
+                    return false;
+                };
                 pool.heap = Some(heap);
                 pool.buffer = Some(buffer);
                 pool.backing_bytes = len;
@@ -429,7 +434,7 @@ pub(crate) fn map(id: u32, offset: u64, len: usize, at: usize) -> bool {
             let page_offset = offset + (page - at) as u64;
             let view = unsafe {
                 MapViewOfFile3(
-                    pool.mapping,
+                    mapping,
                     GetCurrentProcess(),
                     page as *const c_void,
                     page_offset,
@@ -461,7 +466,7 @@ pub(crate) fn map(id: u32, offset: u64, len: usize, at: usize) -> bool {
                         );
                     }
                     state.views.remove(&old);
-                    pool.views -= 1;
+                    state.pools[id as usize].as_mut().unwrap().views -= 1;
                 }
                 return false;
             }
@@ -470,8 +475,42 @@ pub(crate) fn map(id: u32, offset: u64, len: usize, at: usize) -> bool {
             page,
             (PAGE, id as usize, offset + (page - at) as u64, section_backed),
         );
-        pool.views += 1;
+        state.pools[id as usize].as_mut().unwrap().views += 1;
         mapped.push(page);
+    }
+    let mut old_protection = 0;
+    let cpu_protection = if protection == 0 {
+        PAGE_NOACCESS
+    } else {
+        PAGE_READWRITE
+    };
+    if unsafe {
+        VirtualProtect(
+            at as *const c_void,
+            len,
+            cpu_protection,
+            &mut old_protection,
+        )
+    } == 0
+    {
+        if section_backed {
+            for &page in &mapped {
+                unsafe {
+                    UnmapViewOfFile2(
+                        GetCurrentProcess(),
+                        MEMORY_MAPPED_VIEW_ADDRESS {
+                            Value: page as *mut c_void,
+                        },
+                        MEM_PRESERVE_PLACEHOLDER,
+                    );
+                }
+            }
+        }
+        for page in mapped {
+            state.views.remove(&page);
+            state.pools[id as usize].as_mut().unwrap().views -= 1;
+        }
+        return false;
     }
     crate::um::native_mark(at, len, true);
     true

@@ -1329,7 +1329,7 @@ pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
 
 fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
     if native::active() {
-        let shown = native::map(id, offset, len, at);
+        let shown = native::map(id, offset, len, at, protection);
         if shown {
             crate::texture::ledger::shown(at, len, id, offset);
         }
@@ -1803,9 +1803,16 @@ pub(crate) fn phase_buffer(heap: &ID3D12Heap, steps: u64) -> Option<ID3D12Resour
 }
 
 pub(crate) fn placeable(start: u64, len: u64) -> bool {
-    !cpu_ask(start, len, "placed copy range")
-        && !REFUSED.load(Ordering::Acquire)
-        && covers(start, len)
+    if cpu_ask(start, len, "placed copy range") || REFUSED.load(Ordering::Acquire) {
+        return false;
+    }
+    if native::active() {
+        return usize::try_from(start)
+            .ok()
+            .zip(usize::try_from(len).ok())
+            .is_some_and(|(at, len)| native::resolve(at, len).is_some());
+    }
+    covers(start, len)
 }
 
 fn mirrored(chunk: usize) -> Option<(ID3D12Heap, ID3D12Resource, u64)> {
