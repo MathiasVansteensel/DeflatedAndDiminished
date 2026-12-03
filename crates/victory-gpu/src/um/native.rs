@@ -78,9 +78,8 @@ pub(crate) fn enable() -> bool {
         return true;
     }
     // This backend is still a prototype: the capability probe does not prove
-    // that sparse title ranges can be represented by the D3D12 mirrors. Keep
-    // it opt-in so normal runs fail closed instead of reporting GPU-visible
-    // memory based only on the small disposable probe.
+    // the page-granular XMem alias path, resource lifetimes, or GPU coherency.
+    // Keep it opt-in rather than infer support from the disposable probe.
     if std::env::var_os("VICTORY_EXPERIMENTAL_NATIVE_UM").as_deref()
         != Some(std::ffi::OsStr::new("1"))
     {
@@ -328,78 +327,62 @@ fn close_pool(pool: Pool) {
     }
 }
 
-/// Map a physical section into a reserved placeholder. Committed private
-/// XMem allocations are already their own canonical host backing, so those
-/// alias requests are recorded as covered without replacing the allocation.
+/// Bind title pages to a physical-page section. Keep mappings page-granular:
+/// XMem can later replace or release only part of a previously bound run.
 pub(crate) fn map(id: u32, offset: u64, len: usize, at: usize) -> bool {
-    if !active() || len == 0 {
+    const PAGE: usize = 64 << 10;
+    if !active()
+        || len == 0
+        || !at.is_multiple_of(PAGE)
+        || !len.is_multiple_of(PAGE)
+        || !offset.is_multiple_of(PAGE as u64)
+    {
         return false;
     }
+    let Some(offset_end) = usize::try_from(offset)
+        .ok()
+        .and_then(|offset| offset.checked_add(len))
+    else {
+        return false;
+    };
+    let Some(address_end) = at.checked_add(len) else {
+        return false;
+    };
     let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
-    if state.views.contains_key(&at) {
-        return false;
-    }
     let Some(Some(pool)) = state.pools.get_mut(id as usize) else {
         return false;
     };
-    let Some(end) = usize::try_from(offset).ok().and_then(|o| o.checked_add(len)) else {
-        return false;
-    };
-    if end > pool.bytes {
+    if pool.dead || offset_end > pool.bytes {
         return false;
     }
-    let mut info = MEMORY_BASIC_INFORMATION::default();
-    let queried = unsafe {
-        VirtualQuery(
-            at as *const c_void,
-            &mut info,
-            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-        )
-    };
-    if queried == 0 {
-        return false;
-    }
-    let section_backed = if info.State == MEM_RESERVE {
-        if pool.mapping.is_null() {
+    let section_backed = !pool.mapping.is_null();
+    for page in (at..address_end).step_by(PAGE) {
+        if state.views.contains_key(&page) {
             return false;
         }
-        let mapped = unsafe {
-            MapViewOfFile3(
-                pool.mapping,
-                GetCurrentProcess(),
-                at as *const c_void,
-                offset,
-                len,
-                MEM_REPLACE_PLACEHOLDER,
-                PAGE_READWRITE,
-                std::ptr::null_mut(),
-                0,
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        if unsafe {
+            VirtualQuery(
+                page as *const c_void,
+                &mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
             )
-        };
-        if mapped.Value as usize != at {
-            if !mapped.Value.is_null() {
-                let wrong = windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: mapped.Value,
-                };
-                unsafe {
-                    UnmapViewOfFile2(GetCurrentProcess(), wrong, MEM_PRESERVE_PLACEHOLDER);
-                }
+        } == 0
+        {
+            return false;
+        }
+        if section_backed && info.State != MEM_RESERVE {
+            return false;
+        }
+        if !section_backed {
+            let region_end = (info.BaseAddress as usize).checked_add(info.RegionSize);
+            if info.State != MEM_COMMIT
+                || !region_end.is_some_and(|end| page.checked_add(PAGE).is_some_and(|want| want <= end))
+            {
+                return false;
             }
-            return false;
         }
-        true
-    } else if info.State == MEM_COMMIT {
-        if !pool.mapping.is_null() {
-            return false;
-        }
-        let region_end = (info.BaseAddress as usize).checked_add(info.RegionSize);
-        if !region_end.is_some_and(|end| at.checked_add(len).is_some_and(|want| want <= end)) {
-            return false;
-        }
-        false
-    } else {
-        return false;
-    };
+    }
     if !section_backed && pool.buffer.is_none() {
         let Some(host) = crate::host::host() else {
             return false;
@@ -417,53 +400,130 @@ pub(crate) fn map(id: u32, offset: u64, len: usize, at: usize) -> bool {
             }
         }
     }
-    pool.views += 1;
-    state
-        .views
-        .insert(at, (len, id as usize, offset, section_backed));
+    let mut mapped = Vec::new();
+    for page in (at..address_end).step_by(PAGE) {
+        if section_backed {
+            let page_offset = offset + (page - at) as u64;
+            let view = unsafe {
+                MapViewOfFile3(
+                    pool.mapping,
+                    GetCurrentProcess(),
+                    page as *const c_void,
+                    page_offset,
+                    PAGE,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if view.Value as usize != page {
+                if !view.Value.is_null() {
+                    unsafe {
+                        UnmapViewOfFile2(
+                            GetCurrentProcess(),
+                            MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value },
+                            MEM_PRESERVE_PLACEHOLDER,
+                        );
+                    }
+                }
+                for old in mapped.drain(..) {
+                    unsafe {
+                        UnmapViewOfFile2(
+                            GetCurrentProcess(),
+                            MEMORY_MAPPED_VIEW_ADDRESS {
+                                Value: old as *mut c_void,
+                            },
+                            MEM_PRESERVE_PLACEHOLDER,
+                        );
+                    }
+                    state.views.remove(&old);
+                    pool.views -= 1;
+                }
+                return false;
+            }
+        }
+        state.views.insert(
+            page,
+            (PAGE, id as usize, offset + (page - at) as u64, section_backed),
+        );
+        pool.views += 1;
+        mapped.push(page);
+    }
     crate::um::native_mark(at, len, true);
     true
 }
 
 pub(crate) fn unmap(at: usize, len: usize) -> bool {
-    if !active() {
+    const PAGE: usize = 64 << 10;
+    if !active() || len == 0 || !at.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
         return false;
     }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
     let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&(bytes, id, _, section_backed)) = state.views.get(&at) else {
-        // Direct aliases over committed private memory do not own the view.
+    let mut pages = Vec::new();
+    for page in (at..end).step_by(PAGE) {
+        let Some(&(bytes, id, _, section_backed)) = state.views.get(&page) else {
+            continue;
+        };
+        if bytes != PAGE {
+            return false;
+        }
+        pages.push((page, id, section_backed));
+    }
+    if pages.is_empty() {
+        // Direct aliases over committed private memory do not own a Windows
+        // view, but clearing an already absent range is idempotent.
         crate::um::native_mark(at, len, false);
         return true;
-    };
-    if bytes != len {
-        return false;
     }
     // Drop any placed texture/buffer views before the title changes this
     // address; private allocations otherwise stay pinned by their heap.
     inplace::title_memory_freeing(at, len);
-    if section_backed {
-        let view = windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
-            Value: at as *mut c_void,
-        };
-        let unmapped = unsafe {
-            UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER)
-        } != 0;
-        if !unmapped {
-            return false;
+    for &(page, _, section_backed) in &pages {
+        if section_backed {
+            let unmapped = unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: page as *mut c_void,
+                    },
+                    MEM_PRESERVE_PLACEHOLDER,
+                )
+            } != 0;
+            if !unmapped {
+                return false;
+            }
         }
     }
-    state.views.remove(&at);
-    let close = {
-        let pool = state.pools[id].as_mut().unwrap();
-        pool.views -= 1;
-        pool.dead && pool.views == 0
-    };
+    for &(page, id, _) in &pages {
+        state.views.remove(&page);
+        state.pools[id].as_mut().unwrap().views -= 1;
+    }
     crate::um::native_mark(at, len, false);
-    if close {
-        let pool = state.pools[id].take().unwrap();
+    let close_ids: Vec<usize> = pages
+        .iter()
+        .map(|&(_, id, _)| id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|&id| {
+            state.pools[id]
+                .as_ref()
+                .is_some_and(|pool| pool.dead && pool.views == 0)
+        })
+        .collect();
+    if !close_ids.is_empty() {
+        let closing: Vec<_> = close_ids
+            .iter()
+            .map(|&id| (id, state.pools[id].take().unwrap()))
+            .collect();
         drop(state);
-        let _closed = super::lazy::pool_closing(id);
-        close_pool(pool);
+        for (id, pool) in closing {
+            let _closed = super::lazy::pool_closing(id);
+            close_pool(pool);
+        }
     }
     true
 }
